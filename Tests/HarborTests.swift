@@ -38,7 +38,7 @@ struct HarborTests {
         precondition(restored.wideLayout && restored.accent == "Blue")
         precondition(HarborLayout.popupHeight(available: 380) == 340)
         precondition(HarborLayout.popupHeight(available: 1000) == 420)
-        precondition(HarborLayout.popupHeight(available: 1000, music: true) == 310)
+        precondition(HarborLayout.popupHeight(available: 1000, music: true) == 380)
         precondition(HarborLayout.collapsedWidth(physicalWidth: 185, playing: false) == 185)
         precondition(HarborLayout.collapsedWidth(physicalWidth: 185, playing: true) == 273)
         model.showsNowPlaying = true

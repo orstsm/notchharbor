@@ -1,6 +1,6 @@
 # NotchHarbor rename and compatibility
 
-NotchHarbor 2.15.0 is the continuation of MechaKeys, not a second app. MechaKeys is now the name of its keyboard-sound feature. Spotify and camera features are not yet implemented.
+NotchHarbor 2.15.0 is the continuation of MechaKeys, not a second app. MechaKeys is now the name of its keyboard-sound feature.
 
 ## Intentional legacy identifiers
 
