@@ -362,7 +362,7 @@ struct NotchView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
                     featureRow(icon: "music.note", title: "Spotify Desktop controls",
-                               description: "A compact player and clickable Spotify icon. Only confirmed playback on this Mac decorates the collapsed island; paused tracks remain inside Music. Optional playlists use separate Spotify sign-in with renewal access in Keychain. Playback uses events, not polling.")
+                               description: "A compact player and clickable Spotify icon. Only confirmed playback on this Mac decorates the collapsed island; paused tracks remain inside Music. Playlists follow the account Spotify is using, after connecting each account once. Playback uses events, not polling.")
                     featureRow(icon: "camera.fill", title: "Private camera mirror",
                                description: "Start a circular mirror when needed. No recording, microphone capture or uploads. Closing, tab changes and sleep stop the camera.")
                     featureRow(icon: "paintpalette.fill", title: "Make the island yours",

@@ -100,6 +100,11 @@ struct HarborSettingsView: View {
             Slider(value: $preferences.closeDelay, in: 0.1...1, step: 0.02).accessibilityLabel("Close delay")
             Button("Restore recommended timing") { preferences.hoverDelay = 0.18; preferences.closeDelay = 0.28 }
         case .sounds:
+            // The island's button is unavailable on Bluetooth audio; this switch always works.
+            Toggle("Play keyboard and mouse sounds", isOn: Binding(
+                get: { appDelegate.userSoundEnabled },
+                set: { if $0 != appDelegate.userSoundEnabled { appDelegate.toggleSounds() } }))
+            Text("NotchHarbor listens for key presses and clicks only to play these sounds, and macOS may show a “keyboard and mouse” notice while it does. Turn sounds off to stop listening; the notch, Spotify and Mirror keep working.").font(.callout).foregroundStyle(.secondary)
             Toggle("Mute while microphone is active", isOn: $appDelegate.muteDuringCalls)
             Toggle("Subtle pitch variation", isOn: $appDelegate.pitchVariationEnabled)
             Toggle("Typing-speed dynamics", isOn: $appDelegate.typingDynamicsEnabled)
@@ -109,8 +114,10 @@ struct HarborSettingsView: View {
             Text("Keyboard sounds retain preloaded playback, stale-event protection and 30-second idle suspension.").font(.caption).foregroundStyle(.secondary)
         case .media:
             Toggle("Show Spotify tab", isOn: $preferences.spotifyEnabled)
-            Text("Desktop controls use playback events, not polling. The collapsed island shows artwork only while Spotify is playing on this Mac. Paused or remote playback stays hidden until you hover; Music retains the song. Playlist browsing uses a separate sign-in, with renewal access saved in Keychain.").font(.callout).foregroundStyle(.secondary)
+            Text("Desktop controls use playback events, not polling. The collapsed island shows artwork only while Spotify is playing on this Mac. Paused or remote playback stays hidden until you hover; Music retains the song. Playlists follow the account Spotify is using; each account is connected once.").font(.callout).foregroundStyle(.secondary)
             SpotifyLibrarySetup(library: appDelegate.spotifyLibrary)
+                .onAppear { appDelegate.spotifyLibrary.appear() }
+                .onDisappear { appDelegate.spotifyLibrary.disappear() }
             Divider()
             Toggle("Show camera mirror tab", isOn: $preferences.mirrorEnabled)
             Text("Camera starts only when you click Start Mirror. It stops on tab changes, closing the panel, sleep or session lock. No microphone, recording or uploads. You must start it again after waking.").font(.callout).foregroundStyle(.secondary)

@@ -42,82 +42,142 @@ enum SpotifyLibrarySecurity {
 
 private enum LibraryError: LocalizedError {
     case message(String)
-    var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
-}
-
-/// Keychain can wait for securityd or user approval after unlock/re-signing.
-/// Never perform these blocking calls on MainActor. Serialize mutations so a
-/// disconnect queued after a token save cannot be overtaken by that save.
-enum SpotifyCredentialWorker {
-    private static let queue = DispatchQueue(label: "com.notchharbor.spotify-keychain", qos: .utility)
-    static func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do { continuation.resume(returning: try work()) }
-                catch { continuation.resume(throwing: error) }
-            }
+    /// Spotify no longer accepts the saved sign-in; asking again cannot help.
+    case signInAgain
+    /// Sign-in worked, but Spotify blocks this account, or the whole app.
+    case refused(String)
+    var errorDescription: String? {
+        switch self {
+        case .message(let text): return text
+        case .signInAgain: return "Spotify ended this sign-in. Connect once more to bring your playlists back."
+        case .refused(let advice): return advice
         }
     }
-}
-
-private enum SpotifyLibraryKeychain {
-    static func query(_ client: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.notchharbor.spotify-library", kSecAttrAccount as String: client]
-    }
-    static func read(_ client: String) async throws -> String? {
-        try await SpotifyCredentialWorker.perform { readBlocking(client) }
-    }
-    private static func readBlocking(_ client: String) -> String? {
-        var request = query(client)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-    static func save(_ token: String, client: String) async throws {
-        try await SpotifyCredentialWorker.perform { try saveBlocking(token, client: client) }
-    }
-    private static func saveBlocking(_ token: String, client: String) throws {
-        let data = Data(token.utf8)
-        let result = SecItemUpdate(query(client) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if result == errSecSuccess { return }
-        guard result == errSecItemNotFound else { throw LibraryError.message("Could not save Spotify access in Keychain.") }
-        var request = query(client)
-        request[kSecValueData as String] = data
-        request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        guard SecItemAdd(request as CFDictionary, nil) == errSecSuccess else { throw LibraryError.message("Could not save Spotify access in Keychain.") }
-    }
-    static func delete(_ client: String) async throws -> Bool {
-        try await SpotifyCredentialWorker.perform { deleteBlocking(client) }
-    }
-    private static func deleteBlocking(_ client: String) -> Bool {
-        let result = SecItemDelete(query(client) as CFDictionary)
-        return result == errSecSuccess || result == errSecItemNotFound
+    /// Spotify explains a 403 in its body, as plain text or JSON. The known
+    /// reasons need different fixes, so never collapse them into one guess.
+    static func refusal(_ body: Data) -> LibraryError {
+        struct Reply: Decodable { struct Problem: Decodable { let message: String }; let error: Problem }
+        let raw = (try? JSONDecoder().decode(Reply.self, from: body))?.error.message ?? String(data: body.prefix(2048), encoding: .utf8) ?? ""
+        let reason = String(raw.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ").prefix(200))
+        if reason.localizedCaseInsensitiveContains("premium") {
+            return .refused("Spotify says the owner of this developer app needs active Spotify Premium. After subscribing it can take a few hours to count.")
+        }
+        if reason.localizedCaseInsensitiveContains("registered") {
+            return .refused("Spotify says this account isn’t on the developer app’s list. In the dashboard, open the app with the Client ID shown here → User Management, add this account’s exact email, then choose Try Again.")
+        }
+        let quoted = reason.isEmpty || reason.contains("<") ? "without giving a reason" : "and said: “\(reason)”"
+        return .refused("Spotify refused access \(quoted). In the dashboard, check User Management and that the app owner’s Premium is active.")
     }
 }
 
-/// Loopback-only, bounded and temporary. No cookies, client secret or Spotify
-/// Desktop credentials are read. All browser authorization is user initiated.
+/// One bounded HTTPS exchange, injectable so account flows are testable offline.
+struct SpotifyReply {
+    var status: Int
+    var retryAfter: String?
+    var body: Data
+}
+
+enum SpotifyTransport {
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+    }
+    static func send(_ request: URLRequest) async throws -> SpotifyReply {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 25
+        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let response = response as? HTTPURLResponse else { throw LibraryError.message("Invalid Spotify response.") }
+        guard response.expectedContentLength <= 1_000_000 else { throw LibraryError.message("Spotify response exceeded the safety limit.") }
+        var data = Data()
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            guard data.count < 1_000_000 else { throw LibraryError.message("Spotify response exceeded the safety limit.") }
+            data.append(byte)
+        }
+        return SpotifyReply(status: response.statusCode, retryAfter: response.value(forHTTPHeaderField: "Retry-After"), body: data)
+    }
+}
+
+enum SpotifyLibraryStatus: Equatable {
+    /// No developer Client ID has been entered yet.
+    case needsClientID
+    /// The account Spotify is using has not been connected on this Mac.
+    case needsSignIn
+    /// Connected, but saved by an earlier build that macOS treats as another app.
+    case needsUnlock
+    /// Signed in, but Spotify will not serve this account.
+    case refused
+    case ready
+}
+
+/// Playlists for whichever account Spotify Desktop is using. Each account is
+/// authorized once in the browser; after that it is restored without asking.
+/// The sign-in listener is loopback-only, bounded and temporary. No cookies,
+/// client secret or Spotify Desktop credentials are read.
 @MainActor
 final class SpotifyLibrary: ObservableObject {
+    private struct Session {
+        var refreshToken: String
+        var accessToken: String?
+        var expiresAt = Date.distantPast
+        var playlists: [SpotifyPlaylist] = []
+        var offset = 0
+        var hasMore = false
+        var triedAt = Date.distantPast
+        var loaded = false
+    }
+
     @Published var clientID: String
+    @Published var remember: Bool { didSet { defaults.set(remember, forKey: "harbor.spotifyRemember") } }
+    @Published private(set) var status: SpotifyLibraryStatus = .needsSignIn
+    @Published private(set) var account: SpotifyAccount?
     @Published private(set) var playlists: [SpotifyPlaylist] = []
-    @Published private(set) var busy = false
-    @Published private(set) var connected: Bool
-    @Published private(set) var message = "Connect your Spotify library to browse playlists."
     @Published private(set) var hasMore = false
+    @Published private(set) var busy = false
     @Published private(set) var authorizing = false
-    @Published private(set) var needsCredentialAccess = false
-    @Published private(set) var hasUnsavedAccess = false
-    // Legacy login Keychain can display UI even with no-authentication flags.
-    // Only explicit user actions may read/write it. Automatic renewal uses RAM.
-    private var refreshToken: String?
-    private var saveConnection = true
-    private let readCredential: (String) async throws -> String?
-    private let saveCredential: (String, String) async throws -> Void
+    @Published private(set) var message = ""
+    /// The list on screen belongs to a different account than Spotify Desktop's.
+    @Published private(set) var differsFromDesktop = false
+
     private let defaults: UserDefaults
+    private let store: SpotifyAccountStore
+    private let vault: SpotifyVault
+    private let send: (URLRequest) async throws -> SpotifyReply
+    private let desktopAccount: () -> String?
+    private let openURL: (URL) -> Bool
+    /// The songs inside the playlists, and where playback is among them.
+    private(set) lazy var songs = SpotifySongBrowser(settle: songSettle, isListed: { [weak self] id in self?.playlists.contains { $0.id == id } == true },
+                                                     fetch: { [weak self] path in
+        guard let self else { throw CancellationError() }
+        return try await self.content(path)
+    }, command: { [weak self] path, body in
+        guard let self else { throw CancellationError() }
+        return try await self.content(path, put: body)
+    }, onlyComputerIsThisMac: { [weak self] in
+        self?.differsFromDesktop == false && !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty
+    })
+    private let songSettle: TimeInterval
     private var storedClient: String { defaults.string(forKey: "harbor.spotifyClientID") ?? "" }
+    private var enteredClient: String { clientID.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// The Client ID box holds a different app than the one in use. Only signing
+    /// in again applies it; retrying would quietly keep using the old app.
+    var hasNewClientID: Bool { enteredClient != storedClient && SpotifyLibrarySecurity.validClientID(enteredClient) }
+    /// Enough of the Client ID in use to compare it with the dashboard.
+    var clientSummary: String { storedClient.isEmpty ? "" : "\(storedClient.prefix(4))…\(storedClient.suffix(4))" }
+
+    private var sessions: [String: Session] = [:]
+    /// Signed in, but Spotify refused to say who it is. Kept for Try Again.
+    private var unidentified: Session?
+    private var unidentifiedDesktop: String?
+    private var unreadable = Set<String>()
+    private var renewals: [String: Task<String, Error>] = [:]
+    private var visible = false
+    private var retryAfter = Date.distantPast
+
     private var listener: NWListener?
     private var connections: [UUID: NWConnection] = [:]
     private var operation: Task<Void, Never>?
@@ -125,33 +185,154 @@ final class SpotifyLibrary: ObservableObject {
     private var generation = 0
     private var verifier = ""
     private var state = ""
-    private var accessToken: String?
-    private var expiresAt = Date.distantPast
-    private var offset = 0
-    private var refreshedAt = Date.distantPast
-    private var retryAfter = Date.distantPast
 
     init(defaults: UserDefaults = .standard,
-         readCredential: @escaping (String) async throws -> String? = { try await SpotifyLibraryKeychain.read($0) },
-         saveCredential: @escaping (String, String) async throws -> Void = { try await SpotifyLibraryKeychain.save($0, client: $1) }) {
+         vault: SpotifyVault = .live,
+         send: @escaping (URLRequest) async throws -> SpotifyReply = SpotifyTransport.send,
+         desktopAccount: @escaping () -> String? = { SpotifyDesktopAccount.current() },
+         openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         songSettle: TimeInterval = 1) {
+        self.songSettle = songSettle
         self.defaults = defaults
-        self.clientID = defaults.string(forKey: "harbor.spotifyClientID") ?? ""
-        self.connected = defaults.bool(forKey: "harbor.spotifyLibraryConnected")
-        self.readCredential = readCredential
-        self.saveCredential = saveCredential
+        self.store = SpotifyAccountStore(defaults: defaults)
+        self.vault = vault
+        self.send = send
+        self.desktopAccount = desktopAccount
+        self.openURL = openURL
+        clientID = defaults.string(forKey: "harbor.spotifyClientID") ?? ""
+        remember = defaults.object(forKey: "harbor.spotifyRemember") as? Bool ?? true
     }
+
+    // MARK: Following Spotify Desktop
 
     func appear() {
-        if connected && Date().timeIntervalSince(refreshedAt) > 300 { refresh() }
+        visible = true
+        followDesktop()
+        if let account, status == .ready, sessions[account.id]?.loaded == true { songs.resume() }
+    }
+    func disappear() {
+        visible = false
+        songs.pause()
     }
 
-    func connect(saveInKeychain: Bool = true) {
-        guard !busy else { return }
-        let client = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard SpotifyLibrarySecurity.validClientID(client) else { message = "Enter the 32-character Client ID from your Spotify developer app—not its secret."; return }
-        if connected && client != storedClient { message = "Disconnect the current library before changing Client ID."; return }
+    /// Spotify launched, quit or changed playback: the cheapest moments to notice
+    /// an account change. Nothing is checked while the playlists are off screen.
+    func desktopChanged() { if visible { followDesktop() } }
+
+    private func followDesktop() {
+        guard !authorizing else { return }
+        guard SpotifyLibrarySecurity.validClientID(storedClient) else { status = .needsClientID; return }
+        let desktop = desktopAccount()
+        let match = store.match(desktop: desktop, client: storedClient)
+        // A refused sign-in has no known owner yet. Leave its instructions up
+        // until Spotify moves to an account that does work.
+        if unidentified != nil {
+            guard desktop != unidentifiedDesktop, match != nil else { return }
+            unidentified = nil
+        }
+        if match?.id != account?.id { show(match) }
+        differsFromDesktop = account != nil && desktop != nil && account?.id != desktop
+        guard let account else {
+            status = .needsSignIn
+            message = store.accounts(client: storedClient).isEmpty ? "" : "Spotify is using an account you haven’t connected yet."
+            return
+        }
+        guard !busy, status != .needsUnlock else { return }
+        guard let session = sessions[account.id] else { restore(account); return }
+        if Date().timeIntervalSince(session.triedAt) > (session.loaded ? 300 : 60) { load(reset: true) }
+    }
+
+    private func show(_ next: SpotifyAccount?) {
         cancel()
-        saveConnection = saveInKeychain
+        account = next
+        songs.reset()
+        message = ""
+        status = next == nil ? .needsSignIn : .ready
+        publish()
+    }
+    private func publish() {
+        let session = account.flatMap { sessions[$0.id] }
+        playlists = session?.playlists ?? []
+        hasMore = session?.hasMore ?? false
+    }
+
+    /// Reads this build's own saved sign-in, which macOS allows without a prompt.
+    /// A failure is remembered, so opening Music never repeats it.
+    private func restore(_ account: SpotifyAccount) {
+        guard account.savedBy != nil else {
+            status = .needsSignIn
+            message = "This account isn’t saved on this Mac. Connect again to see its playlists."
+            return
+        }
+        guard account.savedBy == vault.build, !unreadable.contains(account.id) else {
+            status = .needsUnlock
+            message = "NotchHarbor was updated, so macOS needs you to confirm once."
+            return
+        }
+        read(account, interactive: false)
+    }
+
+    /// Only ever called from a click: macOS may ask for the Mac password.
+    func unlock() {
+        guard !busy, let account, account.savedBy != nil else { return }
+        message = "Approve the macOS prompt, or choose Deny and sign in again."
+        read(account, interactive: true)
+    }
+
+    private func read(_ account: SpotifyAccount, interactive: Bool) {
+        guard let key = account.vaultKey else { return }
+        busy = true
+        let token = generation
+        operation = Task { [weak self] in
+            guard let self else { return }
+            let result: Result<String?, Error>
+            do { result = .success(try await self.vault.read(key, interactive)) } catch { result = .failure(error) }
+            guard self.generation == token, !Task.isCancelled else { return }
+            self.busy = false
+            switch result {
+            case .success(let saved?):
+                self.sessions[account.id] = Session(refreshToken: saved)
+                self.unreadable.remove(account.id)
+                self.status = .ready
+                if account.savedBy != self.vault.build {
+                    await self.persist(account.id, always: true)
+                    guard self.generation == token, !Task.isCancelled else { return }
+                }
+                self.load(reset: true)
+            case .success(nil):
+                self.forget(account, LibraryError.signInAgain.localizedDescription)
+            case .failure:
+                self.unreadable.insert(account.id)
+                self.status = .needsUnlock
+                self.message = interactive ? "macOS did not unlock the saved sign-in. Signing in again works too, and needs no Mac password."
+                    : "macOS needs you to confirm once before NotchHarbor can use the saved sign-in."
+            }
+        }
+    }
+
+    /// Drops a sign-in that no longer works, keeping the account recognizable.
+    private func forget(_ old: SpotifyAccount, _ text: String) {
+        sessions[old.id] = nil
+        if let key = old.vaultKey { Task { _ = await vault.erase(key) } }
+        store.remove(old)
+        if account?.id == old.id { account = nil; songs.reset(); publish() }
+        status = .needsSignIn
+        message = text
+    }
+
+    // MARK: Signing in
+
+    /// Always shows Spotify's approval page, which names the account and offers
+    /// "Not you?". Otherwise the browser silently reuses its last account.
+    func connect() {
+        guard !busy else { return }
+        let client = enteredClient
+        guard SpotifyLibrarySecurity.validClientID(client) else { message = "Enter the 32-character Client ID from your Spotify developer app—not its secret."; return }
+        cancel()
+        if hasNewClientID && status == .refused { // That refusal was about the old app.
+            unidentified = nil
+            status = .needsSignIn
+        }
         do {
             verifier = try SpotifyLibrarySecurity.random()
             state = try SpotifyLibrarySecurity.random()
@@ -161,7 +342,7 @@ final class SpotifyLibrary: ObservableObject {
             listener = server
             busy = true
             authorizing = true
-            message = "Finish signing in in your browser."
+            message = "Finish signing in in your browser. Use the same account as the Spotify app."
             let token = generation
             server.stateUpdateHandler = { [weak self] status in
                 Task { @MainActor in
@@ -172,8 +353,9 @@ final class SpotifyLibrary: ObservableObject {
                         url.queryItems = [URLQueryItem(name: "client_id", value: client), URLQueryItem(name: "response_type", value: "code"),
                             URLQueryItem(name: "redirect_uri", value: SpotifyLibrarySecurity.redirect), URLQueryItem(name: "state", value: self.state),
                             URLQueryItem(name: "code_challenge_method", value: "S256"), URLQueryItem(name: "code_challenge", value: SpotifyLibrarySecurity.challenge(self.verifier)),
-                            URLQueryItem(name: "scope", value: "playlist-read-private playlist-read-collaborative")]
-                        if !NSWorkspace.shared.open(url.url!) { self.fail("Could not open your browser. Try again.") }
+                            URLQueryItem(name: "scope", value: "playlist-read-private playlist-read-collaborative user-read-playback-state user-modify-playback-state"),
+                            URLQueryItem(name: "show_dialog", value: "true")]
+                        if !self.openURL(url.url!) { self.fail("Could not open your browser. Try again.") }
                     case .failed: self.fail("Could not start local Spotify sign-in. Port 43829 may be in use; try again after closing another sign-in window.")
                     default: break
                     }
@@ -224,29 +406,85 @@ final class SpotifyLibrary: ObservableObject {
                 if callback.denied { self.fail("Spotify library access was not granted."); return }
                 guard let code = callback.code else { return }
                 let verifier = self.verifier
-                let saveConnection = self.saveConnection
+                self.verifier = ""
+                self.state = ""
+                self.message = "Connecting…"
                 self.operation = Task { [weak self] in
                     guard let self else { return }
                     do {
-                        try await self.exchange(["grant_type": "authorization_code", "code": code, "redirect_uri": SpotifyLibrarySecurity.redirect, "client_id": client, "code_verifier": verifier], client: client, generation: token)
-                        if saveConnection, let renewal = self.refreshToken {
-                            try await self.saveCredential(renewal, client)
-                            guard self.generation == token, !Task.isCancelled else { return }
-                            self.hasUnsavedAccess = false
-                        }
+                        let reply = try await self.token(["grant_type": "authorization_code", "code": code, "redirect_uri": SpotifyLibrarySecurity.redirect, "client_id": client, "code_verifier": verifier])
                         guard self.generation == token, !Task.isCancelled else { return }
+                        guard let renewal = reply.refresh_token, !renewal.isEmpty else { throw LibraryError.message("Spotify did not grant renewable library access. Connect again.") }
+                        // The exchange proves the Client ID works, so keep it even if
+                        // this particular account is then refused.
+                        if client != self.storedClient { self.sessions.removeAll() } // Sign-ins belong to one app.
                         self.defaults.set(client, forKey: "harbor.spotifyClientID")
-                        self.defaults.set(saveConnection, forKey: "harbor.spotifyLibraryConnected")
+                        self.defaults.removeObject(forKey: "harbor.spotifyLibraryConnected") // Pre-account setting.
                         self.clientID = client
-                        self.connected = true
-                        self.needsCredentialAccess = false
-                        self.busy = false
-                        self.verifier = ""
-                        self.state = ""
-                        self.refresh()
+                        await self.identify(Session(refreshToken: renewal, accessToken: reply.access_token, expiresAt: reply.expiry), generation: token)
                     } catch { if self.generation == token && !Task.isCancelled { self.fail(error.localizedDescription) } }
                 }
             }
+        }
+    }
+
+    /// Asks Spotify whose sign-in this is, then files it under that account.
+    private func identify(_ session: Session, generation token: Int) async {
+        busy = true
+        do {
+            guard let access = session.accessToken else { throw LibraryError.signInAgain }
+            struct Profile: Decodable { let id: String; let display_name: String? }
+            let reply = try await request("me", access: access)
+            guard generation == token, !Task.isCancelled else { return }
+            if reply.status == 401 { throw LibraryError.signInAgain }
+            let profile = try JSONDecoder().decode(Profile.self, from: try accepted(reply))
+            guard SpotifyAccount.isValidID(profile.id) else { throw LibraryError.message("Spotify returned an unusable account. Connect again.") }
+            let client = storedClient
+            let previous = store.accounts(client: client).first { $0.id == profile.id }
+            let name = String((profile.display_name ?? "").prefix(128))
+            let current = SpotifyAccount(id: profile.id, name: name.isEmpty ? "Spotify account" : name, client: client, savedBy: nil)
+            unidentified = nil
+            unreadable.remove(current.id)
+            sessions[current.id] = session
+            store.save(current)
+            let desktop = desktopAccount()
+            store.choose(current, desktop: desktop)
+            account = current
+            songs.reset() // This sign-in may allow more than the last one.
+            differsFromDesktop = desktop != nil && desktop != current.id
+            status = .ready
+            publish()
+            if remember { await persist(current.id, always: true) }
+            // Retire copies left by earlier builds and other developer apps.
+            var stale = [client]
+            if let key = previous?.vaultKey, previous?.savedBy != vault.build || !remember { stale.append(key) }
+            for other in store.all where other.client != client {
+                if let key = other.vaultKey { stale.append(key) }
+                store.remove(other)
+            }
+            for key in stale { _ = await vault.erase(key) }
+            guard generation == token, !Task.isCancelled else { return }
+            busy = false
+            // Connected ahead of time: the list still follows Spotify Desktop.
+            if let shown = store.match(desktop: desktop, client: client), shown.id != current.id {
+                show(shown)
+                differsFromDesktop = false
+                message = "\(current.name) is connected. Its playlists appear when Spotify uses that account."
+                if sessions[shown.id] == nil { restore(shown) }
+                return
+            }
+            load(reset: true)
+        } catch {
+            guard generation == token, !Task.isCancelled else { return }
+            busy = false
+            if case LibraryError.refused = error {
+                unidentified = session
+                unidentifiedDesktop = desktopAccount()
+                account = nil
+                publish()
+                status = .refused
+            } else { unidentified = nil }
+            message = text(for: error)
         }
     }
 
@@ -255,6 +493,11 @@ final class SpotifyLibrary: ObservableObject {
         operation?.cancel()
         operation = nil
         closeListener()
+        if busy {
+            // Interrupted by sleep or an account change: retry on the next look.
+            message = ""
+            if let account { sessions[account.id]?.triedAt = .distantPast }
+        }
         busy = false
         authorizing = false
         verifier = ""
@@ -270,112 +513,60 @@ final class SpotifyLibrary: ObservableObject {
     }
     private func fail(_ text: String) { cancel(); message = text }
 
-    /// The only saved-token read path. Opening Music, refresh, wake and pagination
-    /// never call this method. Refusal is not retried until the next button click.
-    func authorizeSavedAccess() {
-        guard connected, !busy else { return }
-        let token = generation
-        let client = storedClient
-        busy = true
-        message = "Approve the macOS Keychain prompt, or choose Deny and sign in without Keychain."
-        operation = Task { [weak self] in
-            guard let self, self.generation == token, !Task.isCancelled else { return }
-            do {
-                let saved = try await self.readCredential(client)
-                guard self.generation == token, !Task.isCancelled else { return }
-                guard let saved, !saved.isEmpty else { throw LibraryError.message("Saved access was not unlocked. You can sign in without Keychain instead.") }
-                self.refreshToken = saved
-                self.needsCredentialAccess = false
-                self.hasUnsavedAccess = false
-                self.busy = false
-                self.refresh()
-            } catch {
-                guard self.generation == token, !Task.isCancelled else { return }
-                self.busy = false
-                self.needsCredentialAccess = true
-                self.message = "Saved access was not unlocked. You can sign in without Keychain instead."
-            }
-        }
-    }
-
-    func rememberAccess() {
-        guard !busy, let renewal = refreshToken, hasUnsavedAccess else { return }
-        let token = generation
-        let client = storedClient
-        busy = true
-        message = "Saving library access. macOS may request Keychain approval."
-        operation = Task { [weak self] in
-            guard let self, self.generation == token, !Task.isCancelled else { return }
-            do {
-                try await self.saveCredential(renewal, client)
-                guard self.generation == token, !Task.isCancelled else { return }
-                self.defaults.set(true, forKey: "harbor.spotifyLibraryConnected")
-                self.hasUnsavedAccess = false
-                self.busy = false
-                self.message = "Library access saved."
-            } catch {
-                guard self.generation == token, !Task.isCancelled else { return }
-                self.busy = false
-                self.message = "Could not save access. Playlists remain available for this session."
-            }
-        }
-    }
     func disconnect() {
-        guard !busy else { return }
+        guard !busy, let old = account else { return }
         cancel()
-        let token = generation
-        let client = storedClient
+        sessions[old.id] = nil
+        store.remove(old)
+        show(nil)
+        guard let key = old.vaultKey else { message = "Disconnected. You can also remove access on your Spotify account’s Apps page."; return }
         busy = true
-        message = "Removing library access from Keychain…"
+        let token = generation
         operation = Task { [weak self] in
-            let removed = (try? await SpotifyLibraryKeychain.delete(client)) == true
-            guard let self, self.generation == token, !Task.isCancelled else { return }
+            guard let self else { return }
+            let erased = await self.vault.erase(key)
+            guard self.generation == token else { return }
             self.busy = false
-            guard removed else { self.message = "Could not remove the saved credential from Keychain. Try again when unlocked."; return }
-            self.connected = false
-            self.defaults.set(false, forKey: "harbor.spotifyLibraryConnected")
-            self.playlists = []
-            self.hasMore = false
-            self.accessToken = nil
-            self.refreshToken = nil
-            self.needsCredentialAccess = false
-            self.hasUnsavedAccess = false
-            self.expiresAt = .distantPast
-            self.message = "Library disconnected. You can also revoke access in your Spotify account's Apps page."
+            self.message = erased ? "Disconnected. You can also remove access on your Spotify account’s Apps page."
+                : "Disconnected here, but macOS kept the saved sign-in. Remove access on your Spotify account’s Apps page to cancel it."
         }
     }
 
-    func refresh() { load(reset: true) }
-    func loadMore() { if hasMore { load(reset: false) } }
-    private func load(reset: Bool) {
-        guard connected, !busy else { return }
-        guard refreshToken != nil || (accessToken != nil && expiresAt > Date().addingTimeInterval(60)) else {
-            needsCredentialAccess = true
-            message = "Playlists are locked. Unlock saved access or sign in without Keychain. Other controls still work."
-            return
-        }
-        guard Date() >= retryAfter else { message = "Spotify requested a short wait before refreshing again."; return }
+    // MARK: Playlists
+
+    func retry() {
+        guard !busy else { return }
+        if hasNewClientID { connect(); return }
+        guard let session = unidentified else { status = account == nil ? .needsSignIn : .ready; refresh(); return }
+        cancel()
         busy = true
-        message = "Loading playlists…"
+        message = "Checking again…"
         let token = generation
-        let client = storedClient
+        operation = Task { [weak self] in await self?.identify(session, generation: token) }
+    }
+    func refresh() {
+        if let account, sessions[account.id] == nil, status == .ready { restore(account) } else { load(reset: true) }
+    }
+    func loadMore() { if hasMore { load(reset: false) } }
+
+    private func load(reset: Bool) {
+        guard !busy, let account, let start = sessions[account.id] else { return }
+        guard Date() >= retryAfter else { message = "Spotify requested a short wait before refreshing again."; return }
+        let id = account.id
+        sessions[id]?.triedAt = Date()
+        busy = true
+        if start.playlists.isEmpty { message = "Loading playlists…" }
+        let token = generation
         operation = Task { [weak self] in
             guard let self else { return }
             do {
-                if self.accessToken == nil || self.expiresAt < Date().addingTimeInterval(60) {
-                    guard let refresh = self.refreshToken else { throw LibraryError.message("Unlock saved access to renew playlists.") }
-                    try await self.exchange(["grant_type": "refresh_token", "refresh_token": refresh, "client_id": client], client: client, generation: token)
-                }
-                guard self.generation == token, !Task.isCancelled, let access = self.accessToken else { return }
-                var index = reset ? 0 : self.offset
-                var collected = reset ? [] : self.playlists
+                var index = reset ? 0 : start.offset
+                var collected = reset ? [] : start.playlists
                 // Bounded on-demand batches. Larger libraries continue on scroll;
                 // never truncate silently or run a background polling loop.
                 var more = true
                 for _ in 0..<4 {
-                    var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/playlists?limit=50&offset=\(index)")!)
-                    request.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-                    let data = try await self.request(request)
+                    let data = try await self.authorized("me/playlists?limit=50&offset=\(index)", id: id)
                     struct Page: Decodable { let items: [SpotifyPlaylist?]; let next: String? }
                     let page = try JSONDecoder().decode(Page.self, from: data)
                     guard self.generation == token, !Task.isCancelled else { return }
@@ -387,69 +578,136 @@ final class SpotifyLibrary: ObservableObject {
                     more = page.next != nil && !page.items.isEmpty && index < 100_000
                     if !more { break }
                 }
-                self.playlists = collected
-                self.offset = index
-                self.hasMore = more
-                self.refreshedAt = Date()
-                self.message = collected.isEmpty ? "No playlists returned by Spotify." : ""
+                self.sessions[id]?.playlists = collected
+                self.sessions[id]?.offset = index
+                self.sessions[id]?.hasMore = more
+                self.sessions[id]?.loaded = true
                 self.busy = false
+                self.status = .ready
+                self.message = collected.isEmpty ? "No playlists returned by Spotify." : ""
+                self.publish()
+                if self.visible { self.songs.resume() }
             } catch {
                 guard self.generation == token, !Task.isCancelled else { return }
                 self.busy = false
-                self.message = (error as? LibraryError)?.localizedDescription ?? "Could not load playlists. Check your connection and retry."
+                switch error {
+                case LibraryError.signInAgain: self.forget(account, self.text(for: error))
+                case LibraryError.refused:
+                    self.status = .refused
+                    self.message = self.text(for: error)
+                default: self.message = self.text(for: error)
+                }
             }
         }
     }
 
-    private func exchange(_ values: [String: String], client: String, generation token: Int) async throws {
+    private func text(for error: Error) -> String {
+        (error as? LibraryError)?.localizedDescription ?? "Could not reach Spotify. Check your connection and retry."
+    }
+
+    /// An expired access token is renewed once; a second rejection means the
+    /// user has to sign in again.
+    private func authorized(_ path: String, id: String) async throws -> Data { try accepted(try await reply(path, id: id)) }
+    private func reply(_ path: String, id: String, put body: Data? = nil) async throws -> SpotifyReply {
+        var reply = try await request(path, access: try await access(id, renew: false), put: body)
+        if reply.status == 401 { reply = try await request(path, access: try await access(id, renew: true), put: body) }
+        if reply.status == 401 { throw LibraryError.signInAgain }
+        return reply
+    }
+    /// For the song browser, which explains most refusals in place. Rate limits
+    /// are shared with the playlist list.
+    private func content(_ path: String, put body: Data? = nil) async throws -> SpotifyReply {
+        guard let account, status == .ready, sessions[account.id] != nil, Date() >= retryAfter else { throw LibraryError.message("Spotify is not ready.") }
+        let reply = try await reply(path, id: account.id, put: body)
+        if reply.status == 429 { _ = try accepted(reply) }
+        return reply
+    }
+
+    /// Spotify can replace the renewal token each time it is used, and the old
+    /// one then stops working. One shared renewal per account runs to completion
+    /// and is saved at once, even if the panel closes or the Mac is going to sleep.
+    private func access(_ id: String, renew: Bool) async throws -> String {
+        if let running = renewals[id] { return try await running.value }
+        guard let session = sessions[id] else { throw LibraryError.signInAgain }
+        if !renew, let token = session.accessToken, session.expiresAt > Date().addingTimeInterval(60) { return token }
+        let client = storedClient
+        let task = Task { @MainActor [self] () throws -> String in
+            defer { renewals[id] = nil }
+            let reply = try await token(["grant_type": "refresh_token", "refresh_token": session.refreshToken, "client_id": client])
+            guard sessions[id] != nil else { throw CancellationError() }
+            sessions[id]?.accessToken = reply.access_token
+            sessions[id]?.expiresAt = reply.expiry
+            if let rotated = reply.refresh_token, !rotated.isEmpty, rotated != session.refreshToken {
+                sessions[id]?.refreshToken = rotated
+                await persist(id, always: false)
+            }
+            return reply.access_token
+        }
+        renewals[id] = task
+        return try await task.value
+    }
+
+    /// Saves under this build, then retires whatever an earlier build left.
+    private func persist(_ id: String, always: Bool) async {
+        guard let session = sessions[id], var owner = store.accounts(client: storedClient).first(where: { $0.id == id }),
+              always || owner.savedBy != nil else { return }
+        let old = owner.vaultKey
+        let key = SpotifyAccount.vaultKey(client: owner.client, id: id, build: vault.build)
+        do { try await vault.save(session.refreshToken, key) } catch {
+            NSLog("NotchHarbor could not save the Spotify sign-in; it lasts until the app quits.")
+            return
+        }
+        guard sessions[id] != nil else { _ = await vault.erase(key); return } // Disconnected meanwhile.
+        owner.savedBy = vault.build
+        store.save(owner)
+        if account?.id == id { account = owner }
+        if let old, old != key { _ = await vault.erase(old) }
+    }
+
+    // MARK: Requests
+
+    private struct TokenReply: Decodable {
+        let access_token: String
+        let expires_in: Double
+        let refresh_token: String?
+        var expiry: Date { Date().addingTimeInterval(min(86400, max(0, expires_in))) }
+    }
+    private func token(_ values: [String: String]) async throws -> TokenReply {
         var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = SpotifyLibrarySecurity.form(values)
-        let data = try await self.request(request)
-        struct Token: Decodable { let access_token: String; let expires_in: Double; let refresh_token: String? }
-        let reply = try JSONDecoder().decode(Token.self, from: data)
-        guard self.generation == token, !Task.isCancelled else { throw CancellationError() }
-        guard !reply.access_token.isEmpty else { throw LibraryError.message("Spotify returned invalid access. Connect again.") }
-        if let refresh = reply.refresh_token {
-            guard !refresh.isEmpty else { throw LibraryError.message("Spotify returned invalid renewal access.") }
-            if refresh != refreshToken { hasUnsavedAccess = true }
-            refreshToken = refresh
+        let reply = try await send(request)
+        if reply.status == 400 || reply.status == 401 {
+            struct Problem: Decodable { let error: String }
+            let problem = (try? JSONDecoder().decode(Problem.self, from: reply.body))?.error
+            if problem == "invalid_grant" { throw LibraryError.signInAgain }
+            throw LibraryError.message("Spotify rejected the developer app. Check its Client ID and redirect address under Developer app.")
         }
-        else if values["grant_type"] == "authorization_code" { throw LibraryError.message("Spotify did not grant renewable library access. Connect again.") }
-        guard self.generation == token, !Task.isCancelled else { throw CancellationError() }
-        accessToken = reply.access_token
-        expiresAt = Date().addingTimeInterval(min(86400, max(0, reply.expires_in)))
+        let decoded = try JSONDecoder().decode(TokenReply.self, from: try accepted(reply))
+        guard !decoded.access_token.isEmpty else { throw LibraryError.message("Spotify returned invalid access. Connect again.") }
+        return decoded
     }
-
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+    private func request(_ path: String, access: String, put body: Data? = nil) async throws -> SpotifyReply {
+        var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/\(path)")!)
+        request.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+        if let body {
+            request.httpMethod = "PUT"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.timeoutInterval = 6 // A click should not wait long for the fallback.
+        }
+        return try await send(request)
     }
-    private func request(_ request: URLRequest) async throws -> Data {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 25
-        let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let response = response as? HTTPURLResponse else { throw LibraryError.message("Invalid Spotify response.") }
-        if response.statusCode == 429 {
-            let seconds = Double(response.value(forHTTPHeaderField: "Retry-After") ?? "60") ?? 60
+    private func accepted(_ reply: SpotifyReply) throws -> Data {
+        switch reply.status {
+        case 200: return reply.body
+        case 403: throw LibraryError.refusal(reply.body)
+        case 429:
+            let seconds = Double(reply.retryAfter ?? "") ?? 60
             retryAfter = Date().addingTimeInterval(min(86400, max(1, seconds)))
             throw LibraryError.message("Spotify's rate limit was reached. Please wait before refreshing.")
+        default: throw LibraryError.message("Spotify is unavailable. Please retry later.")
         }
-        if response.statusCode == 401 { accessToken = nil; throw LibraryError.message("Spotify authorization expired. Retry to renew it, or reconnect Library.") }
-        if response.statusCode == 400 { throw LibraryError.message("Spotify rejected sign-in. Check Client ID and redirect URI, then reconnect Library.") }
-        if response.statusCode == 403 { throw LibraryError.message("Spotify denied library access. Check Premium, developer-app allowlist and granted permissions.") }
-        guard response.statusCode == 200, response.expectedContentLength <= 1_000_000 else { throw LibraryError.message("Spotify is unavailable. Please retry later.") }
-        var data = Data()
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            guard data.count < 1_000_000 else { throw LibraryError.message("Spotify response exceeded the safety limit.") }
-            data.append(byte)
-        }
-        return data
     }
 }

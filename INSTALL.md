@@ -16,6 +16,18 @@ This community build is ad-hoc signed, **not Developer ID-signed or notarized by
 
 An update may require Input Monitoring approval again. If the app opens but keyboard sounds do not work, check the permission for the installed copy and restart the app. Bluetooth audio connections intentionally pause sounds.
 
+## Building it yourself: keep approvals across updates
+
+Without a certificate, macOS treats every build as a different app and asks for Input Monitoring again. Run this once to create a signing certificate that exists only on your Mac:
+
+```sh
+zsh scripts/setup_local_signing.sh
+```
+
+`build.sh` then uses it automatically. On the next build macOS asks for your Mac password; choose **Always Allow**. Approve Input Monitoring once more after installing that build, and later local builds keep it. Spotify playlists still need **Sign In Again** once per update, because macOS ties saved sign-ins to the exact build without an Apple developer certificate.
+
+The certificate is not trusted by Apple or other Macs, so do not share these builds. To undo this, delete **NotchHarbor Local Signing** in Keychain Access.
+
 ## Updates
 
 **Upgrading from MechaKeys:** quit MechaKeys before opening NotchHarbor. After verifying the new app, move the old `MechaKeys.app` from the same Applications folder to Trash so only one installed app remains. Keep `~/Library/Application Support/MechaKeys/` and its sound packs. The source installer handles the app rename with a recoverable backup automatically. Older versions cannot follow the renamed repository's update redirect; download 2.15.0 or newer manually once. A privacy-permission entry may retain the old name until macOS refreshes it.

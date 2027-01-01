@@ -14,7 +14,7 @@ enum ShelfPage {
         case .controls: return CGSize(width: 420, height: 380)
         case .settings: return CGSize(width: 440, height: 600)
         case .about: return CGSize(width: 440, height: 460)
-        case .music: return CGSize(width: 620, height: 330)
+        case .music: return CGSize(width: 620, height: 400)
         case .mirror: return CGSize(width: 420, height: 420)
         }
     }

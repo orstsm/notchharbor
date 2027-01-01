@@ -8,6 +8,7 @@ enum NotchHarborApp {
         let delegate = AppDelegate()
         application.delegate = delegate
         application.setActivationPolicy(.accessory)
+        EditMenu.install(in: application)
         withExtendedLifetime(delegate) { application.run() }
     }
 }

@@ -14,6 +14,8 @@ struct SpotifySnapshot: Decodable {
     var repeating: Bool
     var canShuffle: Bool
     var canRepeat: Bool
+    /// `spotify:track:…`, used to find this song in its playlist.
+    var uri: String? = nil
 
     func elapsed(since date: Date, now: Date = Date()) -> Double {
         let value = position + (playing ? max(0, now.timeIntervalSince(date)) : 0)
@@ -29,7 +31,7 @@ enum SpotifyObservationPolicy {
 
 /// Fixed, local Spotify commands. Track metadata is never inserted into scripts.
 enum SpotifyCommand: Equatable {
-    case refresh, setPlaying(Bool), next, previous, seek(Double), volume(Double), shuffle, repeatTrack, playlist(String)
+    case refresh, setPlaying(Bool), next, previous, seek(Double), volume(Double), shuffle, repeatTrack, playlist(String), song(String, playlist: String)
     var isRefresh: Bool { self == .refresh }
     var script: String {
         switch self {
@@ -38,6 +40,9 @@ enum SpotifyCommand: Equatable {
         case .playlist(let id):
             guard SpotifyPlaylistID.isValid(id) else { return "" }
             return "s.playTrack('spotify:playlist:\(id)');"
+        case .song(let uri, let id):
+            guard SpotifySongURI.isValid(uri), SpotifyPlaylistID.isValid(id) else { return "" }
+            return "s.playTrack('\(uri)', {inContext: 'spotify:playlist:\(id)'});"
         case .next: return "s.nextTrack();"
         case .previous: return "s.previousTrack();"
         case .seek(let value): return "s.playerPosition = \(Self.safe(value, maximum: 86400));"
@@ -54,6 +59,13 @@ enum SpotifyCommand: Equatable {
 enum SpotifyPlaylistID {
     static func isValid(_ value: String) -> Bool {
         value.count == 22 && value.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
+    }
+}
+
+enum SpotifySongURI {
+    static func isValid(_ value: String) -> Bool {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        return parts.count == 3 && parts[0] == "spotify" && (parts[1] == "track" || parts[1] == "episode") && SpotifyPlaylistID.isValid(String(parts[2]))
     }
 }
 
@@ -78,7 +90,7 @@ struct SpotifyRequestQueue {
 final class SpotifyController: ObservableObject {
     @Published private(set) var snapshot: SpotifySnapshot?
     @Published private(set) var sampledAt = Date()
-    @Published private(set) var message = "Connect to Spotify Desktop to see what’s playing."
+    @Published private(set) var message = "Open Spotify and play a song to see it here."
     @Published private(set) var busy = false
     @Published private(set) var artwork: NSImage?
     @Published private(set) var localOutput: SpotifyLocalOutputState = .unavailable
@@ -109,10 +121,15 @@ final class SpotifyController: ObservableObject {
     private var observer: NSObjectProtocol?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var process: Process?
+    /// Spotify launched, quit or changed playback, so its account may differ.
+    var onDesktopActivity: (() -> Void)?
 
+    /// Opening Music is the request to connect; no separate button is needed.
+    /// It is remembered only after Spotify answers, so a launch never prompts.
     func appear() {
         let alreadyObserving = observer != nil
         visible = true
+        connected = true
         updateObservation()
         if alreadyObserving && observing { refresh() }
     }
@@ -145,6 +162,7 @@ final class SpotifyController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.connected else { return }
+                self.onDesktopActivity?()
                 self.refresh()
             }
         }
@@ -152,7 +170,11 @@ final class SpotifyController: ObservableObject {
             workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       app.bundleIdentifier == "com.spotify.client" else { return }
-                Task { @MainActor in if self?.connected == true { self?.refresh() } }
+                Task { @MainActor in
+                    guard let self, self.connected else { return }
+                    self.onDesktopActivity?()
+                    self.refresh()
+                }
             })
         }
         refresh()
@@ -221,6 +243,13 @@ final class SpotifyController: ObservableObject {
         send(.playlist(id))
     }
 
+    /// Starts one song but keeps the playlist around it, so Next carries on.
+    func playSong(_ uri: String, in playlist: String) {
+        guard SpotifySongURI.isValid(uri), SpotifyPlaylistID.isValid(playlist) else { return }
+        if !connected { connect() }
+        send(.song(uri, playlist: playlist))
+    }
+
     private func freezeSnapshot() {
         guard var track = snapshot else { return }
         track.position = track.elapsed(since: sampledAt)
@@ -245,6 +274,7 @@ final class SpotifyController: ObservableObject {
         guard observing else { return }
         outputMonitor?.refresh()
         if case .playlist(let id) = command, !SpotifyPlaylistID.isValid(id) { return }
+        if case .song = command, command.script.isEmpty { return }
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty else {
             freezeSnapshot()
             message = "Open Spotify Desktop and choose a song."
@@ -291,7 +321,8 @@ final class SpotifyController: ObservableObject {
           playing:s.playerState() === 'playing', duration:read(function(){return t.duration()/1000;},0),
           position:read(function(){return s.playerPosition();},0), volume:read(function(){return s.soundVolume();},50),
           shuffle:read(function(){return s.shuffling();},false), repeating:read(function(){return s.repeating();},false),
-          canShuffle:read(function(){return s.shufflingEnabled();},false), canRepeat:read(function(){return s.repeatingEnabled();},false)});
+          canShuffle:read(function(){return s.shufflingEnabled();},false), canRepeat:read(function(){return s.repeatingEnabled();},false),
+          uri:text(function(){return t.id();})});
         """
         // A click sends only its command, without a dozen metadata round trips.
         let script = command.isRefresh ? metadataScript : "var s = Application('com.spotify.client'); if (!s.running()) throw Error('Not running'); \(command.script) JSON.stringify({ok:true});"
@@ -308,7 +339,7 @@ final class SpotifyController: ObservableObject {
             snapshot = confirmedSnapshot ?? snapshot
             sampledAt = confirmedAt
             freezeSnapshot()
-            message = "Could not connect to Spotify. Try Connect again."
+            message = "Could not connect to Spotify. Try again."
             return
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 20) { if child.isRunning { child.terminate() } }

@@ -34,7 +34,7 @@ final class HarborPreferences: ObservableObject {
 }
 
 enum HarborLayout {
-    static func popupHeight(available: Double, music: Bool = false) -> Double { min(music ? 310 : 420, max(160, available - 40)) }
+    static func popupHeight(available: Double, music: Bool = false) -> Double { min(music ? 380 : 420, max(160, available - 40)) }
     static func collapsedWidth(physicalWidth: Double, playing: Bool) -> Double {
         physicalWidth + (playing ? 88 : 0)
     }

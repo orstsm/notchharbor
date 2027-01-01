@@ -14,6 +14,9 @@ final class GlobalKeyboardMonitor {
     var suppressKeyRepeat = true
     private var repeatFilter = KeyRepeatFilter()
 
+    /// False when macOS has switched the tap off, for example after a wake.
+    var isListening: Bool { eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
+
     init(onInput: @escaping (GlobalInputEvent) -> Void) {
         self.onInput = onInput
     }
@@ -105,6 +108,14 @@ final class GlobalKeyboardMonitor {
 
     deinit {
         stop()
+    }
+}
+
+/// Without permission there is no event to wait for, so the app has to look
+/// again now and then. Nobody can grant it while the Mac or its screen sleeps.
+enum KeyboardAccessPolicy {
+    static func shouldCheckAgain(systemSleeping: Bool, displayAsleep: Bool, soundEnabled: Bool, hasAccess: Bool) -> Bool {
+        !systemSleeping && !displayAsleep && soundEnabled && !hasAccess
     }
 }
 

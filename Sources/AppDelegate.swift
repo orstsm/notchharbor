@@ -89,12 +89,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     private var bluetoothAudioMonitor: BluetoothAudioMonitor?
     private var microphoneActivityMonitor: MicrophoneActivityMonitor?
     private let customSoundPackLibrary: CustomSoundPackLibrary?
-    private var userSoundEnabled: Bool
+    @Published private(set) var userSoundEnabled: Bool
 
     private var notchWindowController: NotchWindowController?
     private var menuBarController: MenuBarController?
     private var lifecycleMonitor: WorkspaceLifecycleMonitor?
     private var systemSleeping = false
+    private var displayAsleep = false
 
     var callMuteActive: Bool { muteDuringCalls && microphoneActive }
 
@@ -148,14 +149,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Publishers.CombineLatest(spotify.$snapshot, spotify.$localOutput).sink { [weak self] snapshot, output in
             guard let self else { return }
+            self.spotifyLibrary.songs.observe(snapshot)
             self.shelfModel.hasSpotifyTrack = self.preferences.spotifyEnabled && snapshot != nil
             self.shelfModel.showsNowPlaying = SpotifyIslandPolicy.shouldShow(enabled: self.preferences.spotifyEnabled, playing: snapshot?.playing == true, localOutput: output)
         }.store(in: &mediaSubscriptions)
+        spotify.onDesktopActivity = { [weak self] in self?.spotifyLibrary.desktopChanged() }
         preferences.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { [weak self] in self?.updateIslandMusic() }
         }.store(in: &mediaSubscriptions)
         mediaSleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
+                self?.displayAsleep = true
+                self?.accessCheckTimer?.invalidate()
+                self?.accessCheckTimer = nil
                 self?.mirror.stop()
                 self?.spotify.setSuspended(true)
                 self?.spotifyLibrary.cancel()
@@ -165,8 +171,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         }
         mediaWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self, !self.systemSleeping else { return }
+                guard let self else { return }
+                self.displayAsleep = false
+                guard !self.systemSleeping else { return }
                 self.spotify.setSuspended(false)
+                self.updateKeyboardAccess()
             }
         }
         updateChecker.start()
@@ -328,12 +337,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func recoverAfterWake() {
+        // Sleep removed the event tap and its held-key state, so a wake makes a
+        // new one. The settling check replaces it only if macOS switched it off:
+        // each new tap counts as another keyboard access in macOS's notice.
+        if systemSleeping || keyboardMonitor?.isListening != true {
+            keyboardMonitor?.stop()
+            keyboardMonitor = nil
+        }
         systemSleeping = false
+        displayAsleep = false
         spotify.setSuspended(false)
-        // Recreate the event tap even if the old object still existed. Also
-        // clears held-key state when key-up was missed while the Mac slept.
-        keyboardMonitor?.stop()
-        keyboardMonitor = nil
         bluetoothAudioMonitor?.stop()
         microphoneActivityMonitor?.stop()
         bluetoothAudioConnected = bluetoothAudioMonitor?.hasConnectedBluetoothAudioOutput ?? false
@@ -459,7 +472,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func startAccessChecksIfNeeded() {
-        guard !systemSleeping, soundEnabled, !hasKeyboardAccess, accessCheckTimer == nil else { return }
+        guard accessCheckTimer == nil, KeyboardAccessPolicy.shouldCheckAgain(
+            systemSleeping: systemSleeping, displayAsleep: displayAsleep, soundEnabled: soundEnabled, hasAccess: hasKeyboardAccess
+        ) else { return }
         accessCheckTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.accessCheckTimer = nil

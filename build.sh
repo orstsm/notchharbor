@@ -68,7 +68,17 @@ xcrun lipo -create \
     "$BUILD_DIR/x86_64/NotchHarbor" \
     -output "$MACOS_DIR/NotchHarbor"
 
-SIGNING_IDENTITY="${MECHAKEYS_SIGNING_IDENTITY:--}"
+# Without an explicit identity, use this Mac's own certificate when
+# scripts/setup_local_signing.sh has created one. It keeps privacy approvals
+# across local builds. CI and community packages stay ad-hoc signed.
+SIGNING_IDENTITY="${MECHAKEYS_SIGNING_IDENTITY:-}"
+TIMESTAMP="--timestamp"
+if [[ -z "$SIGNING_IDENTITY" ]]; then
+    SIGNING_IDENTITY="$({ security find-certificate -c "NotchHarbor Local Signing" -Z 2>/dev/null || true; } | awk '/^SHA-1 hash:/ { print $3; exit }')"
+    SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
+    TIMESTAMP="--timestamp=none"
+    [[ "$SIGNING_IDENTITY" == "-" ]] || echo "Signing with this Mac's local certificate. Not notarized by Apple; for this Mac only."
+fi
 python3 "$PROJECT_DIR/scripts/verify_bundle.py" "$APP_DIR" --unsigned
 
 # Files copied from development tools can carry provenance metadata that makes
@@ -91,7 +101,7 @@ else
         --deep \
         --options runtime \
         --entitlements "$PROJECT_DIR/NotchHarbor.entitlements" \
-        --timestamp \
+        "$TIMESTAMP" \
         --sign "$SIGNING_IDENTITY" \
         "$APP_DIR"
 fi
